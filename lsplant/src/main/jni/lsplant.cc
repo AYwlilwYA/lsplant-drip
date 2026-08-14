@@ -4,8 +4,12 @@ module;
 
 #include <android/api-level.h>
 #include <bits/sysconf.h>
+#include <cstdio>
+#include <cstring>
 #include <errno.h>
+#include <fcntl.h>
 #include <jni.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/system_properties.h>
@@ -483,11 +487,104 @@ std::atomic_flag trampoline_lock{false};
 constexpr size_t kTrampolineSize = RoundUpTo(sizeof(trampoline), kPointerSize);
 constexpr uintptr_t kAddressMask = 0xFFFU;
 
-// M3 P0: trampoline 页用 memfd 伪装成 ART JIT cache，消除"匿名可执行"映射。
-// 匿名 + PROT_EXEC 是 memory detector 一类检测软件判可疑的主要信号；memfd
-// 映射在 /proc/self/maps 里带路径（/memfd:jit-zygote-cache (deleted)），与
-// ART JIT 一致，检测软件按"有路径"跳过。mmap 后立即 close fd：被映射的
-// 页由内核引用，fd 关闭不失效，/proc/self/fd 也不残留。
+// M4 #86: memfd 失败时不再退回纯匿名映射。Hunter 的 addr_to_symbol 对无路径
+// 匿名映射返回 "[anonymous]"，checkMethodIsHooked 据此判被 hook。回退一律改为
+// 带路径的后备，任一成功即让 /proc/self/maps 带路径：
+//   1) ashmem      → /dev/ashmem/jit-zygote-cache (deleted)（与 memfd 伪装同款）
+//   2) O_TMPFILE   → <可写目录>/#<inode> (deleted)（app 私有目录优先）
+//   3) 既有系统库   → /apex/.../libc.so（MAP_PRIVATE，任何域都允许 exec）
+// 全部失败返回 MAP_FAILED（DoHook 对空跳板优雅跳过，不装该 hook）。
+namespace {
+constexpr unsigned long kAshmemSetName = _IOW(0x77, 1, char[256]);
+constexpr unsigned long kAshmemSetSize = _IOW(0x77, 3, size_t);
+
+#ifndef O_TMPFILE
+#define O_TMPFILE (020000000 | O_DIRECTORY)
+#endif
+
+// 从 /proc/self/cmdline 推导 app 数据目录（/data/user/0/<pkg>）；不存在/不可写返回 0。
+size_t GetAppDataDir(char *buf, size_t cap) {
+    int fd = open("/proc/self/cmdline", O_RDONLY);
+    if (fd < 0) return 0;
+    char cl[128] = {0};
+    ssize_t n = read(fd, cl, sizeof(cl) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    char *p = cl;
+    if (char *colon = std::strchr(p, ':'); colon) *colon = '\0';  // 去掉 ":remote" 进程后缀
+    if (*p == '\0' || *p == '/') return 0;                        // 非 app 进程名（zygote 等）
+    int len = std::snprintf(buf, cap, "/data/user/0/%s", p);
+    if (len <= 0 || static_cast<size_t>(len) >= cap) return 0;
+    if (access(buf, W_OK) != 0) return 0;
+    return static_cast<size_t>(len);
+}
+
+// ashmem 后备：open(/dev/ashmem) + 命名 + 定长，返回 fd。
+int OpenAshmem(size_t size) {
+    int fd = open("/dev/ashmem", O_RDWR);
+    if (fd < 0) return -1;
+    char name[256] = "jit-zygote-cache";
+    if (ioctl(fd, kAshmemSetName, name) != 0 || ioctl(fd, kAshmemSetSize, size) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// O_TMPFILE 后备：在可写目录建无名磁盘文件（maps 显示 <dir>/#<inode> (deleted)）。
+// root/system 上下文对 /data/local/tmp 等可写；app 上下文早期 cmdline 未设进程名、
+// 私有目录推导不可达（见 spec drip-m4-trampoline-anon-fallback.md §5）。
+int OpenTmpFile(size_t size) {
+    char appdir[160];
+    const char *dirs[4];
+    int ndir = 0;
+    if (GetAppDataDir(appdir, sizeof(appdir)) != 0) dirs[ndir++] = appdir;
+    dirs[ndir++] = "/data/local/tmp";
+    dirs[ndir++] = "/data";
+    dirs[ndir++] = "/cache";
+    for (int i = 0; i < ndir; ++i) {
+        int fd = open(dirs[i], O_TMPFILE | O_RDWR, 0600);
+        if (fd < 0) continue;
+        if (ftruncate(fd, static_cast<off_t>(size)) == 0) return fd;
+        close(fd);
+    }
+    return -1;
+}
+
+// 既有系统库后备：MAP_PRIVATE 映射 libc.so，路径天然存在且任意域可 exec。
+void *MapSystemLib(size_t size, int prot, int flags, void *fixed) {
+    static const char *const kLibc[] = {
+        "/apex/com.android.runtime/lib64/bionic/libc.so",
+        "/system/lib64/libc.so",
+        "/system/lib/libc.so",
+    };
+    for (const char *path : kLibc) {
+        int fd = open(path, O_RDONLY);
+        if (fd < 0) continue;
+        void *addr = mmap(fixed, size, prot, flags, fd, 0);
+        close(fd);
+        if (addr != MAP_FAILED) return addr;
+    }
+    return MAP_FAILED;
+}
+
+void *MapWithPath(size_t size, int prot, int flags, void *fixed) {
+    int fd = OpenAshmem(size);
+    if (fd >= 0) {
+        void *addr = mmap(fixed, size, prot, flags, fd, 0);
+        close(fd);
+        if (addr != MAP_FAILED) return addr;
+    }
+    fd = OpenTmpFile(size);
+    if (fd >= 0) {
+        void *addr = mmap(fixed, size, prot, flags, fd, 0);
+        close(fd);
+        if (addr != MAP_FAILED) return addr;
+    }
+    return MapSystemLib(size, prot, flags, fixed);
+}
+}  // namespace
+
 void *AllocateTrampolinePage(size_t size) {
 #ifdef __NR_memfd_create
     int fd = static_cast<int>(syscall(__NR_memfd_create, "jit-zygote-cache", 0));
@@ -505,9 +602,13 @@ void *AllocateTrampolinePage(size_t size) {
             close(fd);
         }
     }
-    // memfd 不可用（seccomp/内核过旧）时退回匿名映射，保证 hook 不中断。
-    return mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
-                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    // M4 #86: memfd 不可用（seccomp/内核过旧）时用带路径的后备，消除
+    // "[anonymous]" 检测面。全失败则返回 MAP_FAILED（不装该 hook），
+    // 绝不退回纯匿名映射。
+    void *addr = MapWithPath(size, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE, nullptr);
+    if (addr != MAP_FAILED) return addr;
+    LOGW("AllocateTrampolinePage: memfd+fallback all failed");
+    return MAP_FAILED;
 }
 
 void *GenerateTrampolineFor(art::ArtMethod *hook) {
