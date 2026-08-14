@@ -4,9 +4,12 @@ module;
 
 #include <android/api-level.h>
 #include <bits/sysconf.h>
+#include <errno.h>
 #include <jni.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <sys/system_properties.h>
+#include <unistd.h>
 
 #include <array>
 #include <atomic>
@@ -480,6 +483,33 @@ std::atomic_flag trampoline_lock{false};
 constexpr size_t kTrampolineSize = RoundUpTo(sizeof(trampoline), kPointerSize);
 constexpr uintptr_t kAddressMask = 0xFFFU;
 
+// M3 P0: trampoline 页用 memfd 伪装成 ART JIT cache，消除"匿名可执行"映射。
+// 匿名 + PROT_EXEC 是 memory detector 一类检测软件判可疑的主要信号；memfd
+// 映射在 /proc/self/maps 里带路径（/memfd:jit-zygote-cache (deleted)），与
+// ART JIT 一致，检测软件按"有路径"跳过。mmap 后立即 close fd：被映射的
+// 页由内核引用，fd 关闭不失效，/proc/self/fd 也不残留。
+void *AllocateTrampolinePage(size_t size) {
+#ifdef __NR_memfd_create
+    int fd = static_cast<int>(syscall(__NR_memfd_create, "jit-zygote-cache", 0));
+#else
+    int fd = -1;
+    errno = ENOSYS;
+#endif
+    if (fd >= 0) {
+        if (ftruncate(fd, static_cast<off_t>(size)) == 0) {
+            void *addr = mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                              MAP_PRIVATE, fd, 0);
+            close(fd);
+            if (addr != MAP_FAILED) return addr;
+        } else {
+            close(fd);
+        }
+    }
+    // memfd 不可用（seccomp/内核过旧）时退回匿名映射，保证 hook 不中断。
+    return mmap(nullptr, size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+}
+
 void *GenerateTrampolineFor(art::ArtMethod *hook) {
     static const size_t kPageSize = sysconf(_SC_PAGESIZE);  // assume
     static const size_t kTrampolineNumPerPage = kPageSize / kTrampolineSize;
@@ -494,9 +524,7 @@ void *GenerateTrampolineFor(art::ArtMethod *hook) {
                 trampoline_lock.wait(true, std::memory_order_acquire);
                 continue;
             }
-            address = reinterpret_cast<uintptr_t>(mmap(nullptr, kPageSize,
-                                                       PROT_READ | PROT_WRITE | PROT_EXEC,
-                                                       MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+            address = reinterpret_cast<uintptr_t>(AllocateTrampolinePage(kPageSize));
             if (address == reinterpret_cast<uintptr_t>(MAP_FAILED)) {
                 PLOGE("mmap trampoline");
                 trampoline_lock.clear(std::memory_order_release);
