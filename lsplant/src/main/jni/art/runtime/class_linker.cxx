@@ -34,10 +34,12 @@ private:
             "art_quick_to_interpreter_bridge"_sym.as<void(void *)>;
 
     inline static auto GetOptimizedCodeFor_ =
-            "_ZN3art15instrumentationL19GetOptimizedCodeForEPNS_9ArtMethodE"_sym.as<void *(ArtMethod *)>;
+        "_ZN3art15instrumentation15Instrumentation19GetOptimizedCodeForEPNS_9ArtMethodE"_sym
+            .as<void *(ArtMethod *)>;
 
-    inline static auto GetRuntimeQuickGenericJniStub_=
-            "_ZNK3art11ClassLinker29GetRuntimeQuickGenericJniStubEv"_sym.as<void *(ClassLinker::*)()>;
+    inline static auto GetOptimizedCodeForL_ =
+        "_ZN3art15instrumentationL19GetOptimizedCodeForEPNS_9ArtMethodE"_sym
+            .as<void *(ArtMethod *)>;
 
     inline static art::ArtMethod *MayGetBackup(art::ArtMethod *method) {
         if (auto backup = IsHooked(method); backup) [[unlikely]] {
@@ -50,43 +52,45 @@ private:
     inline static auto RegisterNativeThread_ =
         "_ZN3art6mirror9ArtMethod14RegisterNativeEPNS_6ThreadEPKvb"_sym.hook->*[]
         <MemBackup auto backup>
-        (ClassLinker *thiz, ArtMethod *method, Thread *thread, const void *native_method, bool is_fast) static -> void {
-            return backup(thiz, MayGetBackup(method), thread, native_method, is_fast);
+        (ArtMethod *method, Thread *thread, const void *native_method,
+         bool is_fast) static -> void {
+            return backup(MayGetBackup(method), thread, native_method, is_fast);
         };
 
     inline static auto UnregisterNativeThread_ =
         "_ZN3art6mirror9ArtMethod16UnregisterNativeEPNS_6ThreadE"_sym.hook->*[]
         <MemBackup auto backup>
-        (ClassLinker *thiz, ArtMethod *method, Thread *thread) static -> void {
-            return backup(thiz, MayGetBackup(method), thread);
+        (ArtMethod *method, Thread *thread) static -> void {
+            return backup(MayGetBackup(method), thread);
         };
 
     inline static auto RegisterNativeFast_ =
         "_ZN3art9ArtMethod14RegisterNativeEPKvb"_sym.hook->*[]
         <MemBackup auto backup>
-        (ClassLinker *thiz, ArtMethod *method, const void *native_method, bool is_fast) static -> void {
-            return backup(thiz, MayGetBackup(method), native_method, is_fast);
+        (ArtMethod *method, const void *native_method, bool is_fast) static -> void {
+            return backup(MayGetBackup(method), native_method, is_fast);
         };
 
-    inline static auto UnregisterNativeFast_ =
-        "_ZN3art9ArtMethod16UnregisterNativeEv"_sym.hook->*[]
+    inline static auto RegisterNativeFastWithReturn_ =
+        "_ZN3art9ArtMethod14RegisterNativeEPKvb"_sym.hook->*[]
         <MemBackup auto backup>
-        (ClassLinker *thiz, ArtMethod *method) static -> void{
-            return backup(thiz, MayGetBackup(method));
+        (ArtMethod *method, const void *native_method,
+         bool is_fast) static -> const void * {
+            return backup(MayGetBackup(method), native_method, is_fast);
         };
 
     inline static auto RegisterNative_ =
         "_ZN3art9ArtMethod14RegisterNativeEPKv"_sym.hook->*[]
         <MemBackup auto backup>
-        (ClassLinker *thiz, ArtMethod *method, const void *native_method) static -> const void * {
-            return backup(thiz, MayGetBackup(method), native_method);
+        (ArtMethod *method, const void *native_method) static -> const void * {
+            return backup(MayGetBackup(method), native_method);
         };
 
     inline static auto UnregisterNative_ =
         "_ZN3art9ArtMethod16UnregisterNativeEv"_sym.hook->*[]
         <MemBackup auto backup>
-        (ClassLinker *thiz, ArtMethod *method) static -> const void * {
-            return backup(thiz, MayGetBackup(method));
+        (ArtMethod *method) static -> void {
+            return backup(MayGetBackup(method));
         };
 
     inline static auto RegisterNativeClassLinker_ =
@@ -99,7 +103,7 @@ private:
     inline static auto UnregisterNativeClassLinker_ =
         "_ZN3art11ClassLinker16UnregisterNativeEPNS_6ThreadEPNS_9ArtMethodE"_sym.hook->*[]
         <MemBackup auto backup>
-        (ClassLinker *thiz, Thread *self, ArtMethod *method) static -> const void * {
+        (ClassLinker *thiz, Thread *self, ArtMethod *method) static -> void {
             return backup(thiz, self, MayGetBackup(method));
         };
 
@@ -134,12 +138,95 @@ private:
         };
 
     inline static auto FixupStaticTrampolinesWithThread_ =
-        "_ZN3art11ClassLinker22FixupStaticTrampolinesEPNS_6ThreadENS_6ObjPtrINS_6mirror5ClassEEE"_sym.hook->*[]
-        <MemBackup auto backup>
-        (ClassLinker *thiz, Thread *self, ObjPtr<mirror::Class> mirror_class) static -> void {
-            backup(thiz, self, mirror_class);
-            RestoreBackup(mirror_class->GetClassDef(), self);
-        };
+        "_ZN3art11ClassLinker22FixupStaticTrampolinesEPNS_6ThreadENS_6ObjPtrINS_6mirror5ClassEEE"_sym
+            .hook
+            ->*[] consteval {
+                    if constexpr (is_arch_v<Arch::kX86>) {
+                        return []<MemBackup auto backup> [[gnu::naked]] (
+                                   ClassLinker * thiz, Thread * self,
+                                   ObjPtr<mirror::Class> mirror_class) static {
+                            asm volatile(R"(
+                                pushl   %eax
+                                pushl   %ebx
+                                pushl   %ecx
+                                pushl   %edx
+                                pushl   %esi
+                                pushl   %edi
+                                pushl   %ebp
+
+                                calll   1f
+                            1:
+                                popl    %eax
+                                addl    $_GLOBAL_OFFSET_TABLE_+[.-1b], %eax
+                                movl    lsplant_bridge_fixup_static_trampolines@GOT(%eax), %eax
+                                movl    (%eax), %eax
+
+                                movl    36(%esp), %ebx
+                                movl    %gs:0, %edx
+                                movl    28(%edx), %edx
+                                cmpl    %ebx, %edx
+                                je      .L.stdcall
+
+                                movl    32(%esp), %ebx
+                                pushl   %ebx
+                                calll   *%eax
+                                addl    $4, %esp
+                                movl    12(%esp), %ebx
+                                movl    32(%esp), %ecx
+                                jmp     .L.restore_backup
+
+                            .L.stdcall:
+                                movl    40(%esp), %ebx
+                                pushl   %ebx
+                                movl    40(%esp), %ebx
+                                pushl   %ebx
+                                movl    40(%esp), %ebx
+                                pushl   %ebx
+                                calll   *%eax
+                                addl    $12, %esp
+                                movl    36(%esp), %ebx
+                                movl    40(%esp), %ecx
+
+                            .L.restore_backup:
+                                calll   2f
+                            2:
+                                popl    %eax
+                                addl    $_GLOBAL_OFFSET_TABLE_+[.-2b], %eax
+                                movl    lsplant_bridge_restore_backup@GOT(%eax), %eax
+                                movl    (%eax), %eax
+                                pushl   %ecx
+                                pushl   %ebx
+                                calll   *%eax
+                                addl    $8, %esp
+
+                                popl    %ebp
+                                popl    %edi
+                                popl    %esi
+                                popl    %edx
+                                popl    %ecx
+                                popl    %ebx
+                                popl    %eax
+                                retl
+
+                                .bss
+                                .global lsplant_bridge_fixup_static_trampolines
+                                .hidden lsplant_bridge_fixup_static_trampolines
+                                .common lsplant_bridge_fixup_static_trampolines, 4, 4
+                                .global lsplant_bridge_restore_backup
+                                .hidden lsplant_bridge_restore_backup
+                                .common lsplant_bridge_restore_backup, 4, 4
+                                .previous
+                            )");
+                        };
+                    } else {
+                        return []<MemBackup auto backup>(
+                                   ClassLinker *thiz, Thread *self,
+                                   ObjPtr<mirror::Class> mirror_class) static -> void {
+                            backup(thiz, self, mirror_class);
+                            RestoreBackup(mirror_class->GetClassDef(), self);
+                        };
+                    }
+                }();
 
     inline static auto FixupStaticTrampolinesRaw_ =
         "_ZN3art11ClassLinker22FixupStaticTrampolinesEPNS_6mirror5ClassE"_sym.hook->*[]
@@ -166,29 +253,106 @@ private:
             RestoreBackup(nullptr, self);
         };
 
+    static void *GetOptimizedCodeFor(ArtMethod *method) {
+        if constexpr (is_arch_v<Arch::kX86>) {
+            extern void *(*get_optimized_code_for)(ArtMethod *)asm(
+                "lsplant_bridge_get_optimized_code_for");
+            get_optimized_code_for =
+                GetOptimizedCodeFor_ ? &GetOptimizedCodeFor_ : &GetOptimizedCodeForL_;
+            return [] [[gnu::naked]] (ArtMethod * method) static -> void * {
+                asm volatile(R"(
+                    pushl   %ebx
+                    pushl   %ecx
+                    pushl   %edx
+                    pushl   %esi
+                    pushl   %edi
+                    pushl   %ebp
+
+                    calll   1f
+                1:
+                    popl    %eax
+                    addl    $_GLOBAL_OFFSET_TABLE_+[.-1b], %eax
+                    movl    lsplant_bridge_get_optimized_code_for@GOT(%eax), %eax
+                    movl    (%eax), %eax
+
+                    movl    28(%esp), %ecx
+                    pushl   %ecx
+                    calll   *%eax
+                    addl    $4, %esp
+
+                    popl    %ebp
+                    popl    %edi
+                    popl    %esi
+                    popl    %edx
+                    popl    %ecx
+                    popl    %ebx
+                    retl
+
+                    .bss
+                    .global lsplant_bridge_get_optimized_code_for
+                    .hidden lsplant_bridge_get_optimized_code_for
+                    .common lsplant_bridge_get_optimized_code_for, 4, 4
+                    .previous
+                )");
+            }(method);
+        } else if (GetOptimizedCodeFor_) [[likely]] {
+            return GetOptimizedCodeFor_(method);
+        } else {
+            return GetOptimizedCodeForL_(method);
+        }
+    }
+
 public:
     static bool Init(JNIEnv *env, const HookHandler &handler) {
         int sdk_int = GetAndroidApiLevel();
 
-        if (sdk_int >= __ANDROID_API_N__ && sdk_int < __ANDROID_API_T__) {
+        if (sdk_int >= kSdkNougat && sdk_int < kSdkTiramisu) {
             handler(ShouldUseInterpreterEntrypoint_);
         }
 
-        bool method_FixupStaticTrampolines_hooked = handler(FixupStaticTrampolinesWithThread_,
-				FixupStaticTrampolines_, FixupStaticTrampolinesRaw_);
-        if (!method_FixupStaticTrampolines_hooked) LOGD("method FixupStaticTrampolines is inlined");
+        bool fixup_static_trampolines_hooked;
+        if constexpr (is_arch_v<Arch::kX86>) {
+            if (handler(FixupStaticTrampolinesWithThread_)) [[likely]] {
+                extern void (*fixup_static_trampolines)(
+                    ClassLinker *, Thread *,
+                    ObjPtr<mirror::Class>) asm("lsplant_bridge_fixup_static_trampolines");
+                extern void (*restore_backup)(
+                    Thread *, ObjPtr<mirror::Class>) asm("lsplant_bridge_restore_backup");
+                fixup_static_trampolines = &FixupStaticTrampolinesWithThread_;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunknown-attributes"
+                restore_backup = +[] [[gnu::force_align_arg_pointer]] (
+                                      Thread * self, ObjPtr<mirror::Class> mirror_class) static {
+                    RestoreBackup(nullptr, Thread::Current());
+                };
+#pragma clang diagnostic pop
+                fixup_static_trampolines_hooked = true;
+            } else {
+                fixup_static_trampolines_hooked =
+                    handler(FixupStaticTrampolines_, FixupStaticTrampolinesRaw_);
+            }
+        } else {
+            fixup_static_trampolines_hooked =
+                handler(FixupStaticTrampolinesWithThread_, FixupStaticTrampolines_,
+                        FixupStaticTrampolinesRaw_);
+        }
+        if (!fixup_static_trampolines_hooked) LOGD("method FixupStaticTrampolines is inlined");
 
-        if (!handler(RegisterNativeClassLinker_, RegisterNative_, RegisterNativeFast_,
-                          RegisterNativeThread_) ||
-            !handler(UnregisterNativeClassLinker_, UnregisterNative_, UnregisterNativeFast_,
-                          UnregisterNativeThread_)) {
+        auto register_native_hooked = sdk_int >= kSdkOreo && sdk_int < kSdkPie
+                                          ? handler(RegisterNativeFastWithReturn_)
+                                          : handler(RegisterNativeClassLinker_, RegisterNative_,
+                                                    RegisterNativeFast_, RegisterNativeThread_);
+        if (!register_native_hooked ||
+            !handler(UnregisterNativeClassLinker_, UnregisterNative_,
+                     UnregisterNativeThread_)) {
             return false;
         }
 
-        if (sdk_int >= __ANDROID_API_R__) {
-            if constexpr (kArch != Arch::kX86 && kArch != Arch::kX86_64) {
+        if (sdk_int >= kSdkR) {
+            if constexpr (!is_arch_v<Arch::kX86, Arch::kAmd64>) {
+                // fixup static trampoline may have been inlined
                 if (!handler(AdjustThreadVisibilityCounter_, MarkVisiblyInitialized_) &&
-                    !method_FixupStaticTrampolines_hooked) {
+                    !fixup_static_trampolines_hooked) {
                     // should hook MarkVisiblyInitialized if FixupStaticTrampolines is inlined
                     LOGW("MarkVisiblyInitialized not hooked");
                 }
@@ -196,7 +360,7 @@ public:
         }
 
         if (!handler(SetEntryPointsToInterpreter_)) [[likely]] {
-            if (handler(GetOptimizedCodeFor_, true)) [[likely]] {
+            if (handler(GetOptimizedCodeFor_, GetOptimizedCodeForL_, true)) [[likely]] {
                 auto obj = JNI_FindClass(env, "java/lang/Object");
                 if (!obj) {
                     return false;
@@ -210,12 +374,12 @@ public:
                 JavaDebuggableGuard guard;
                 // just in case
                 dummy->SetNonNative();
-                art_quick_to_interpreter_bridge_ = GetOptimizedCodeFor_(dummy.get());
+                art_quick_to_interpreter_bridge_ = GetOptimizedCodeFor(dummy.get());
             } else if (!handler(art_quick_to_interpreter_bridge_)) [[unlikely]] {
                 return false;
             }
+            LOGD("art_quick_to_interpreter_bridge = %p", &art_quick_to_interpreter_bridge_);
         }
-        LOGD("art_quick_to_interpreter_bridge = %p", &art_quick_to_interpreter_bridge_);
         return true;
     }
 
